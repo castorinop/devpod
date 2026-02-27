@@ -398,3 +398,115 @@ func (suite *OptionsTestSuite) TestNewOptions_WindowsPaths() {
 	// Just verify it's a valid path that was processed
 	suite.True(filepath.IsAbs(options.Context) || options.Context == ".")
 }
+
+// Test for image-based config - When using "image" instead of "dockerfile",
+// the Dockerfile content may be empty. The file should still be written with prefix + features.
+func (suite *OptionsTestSuite) TestRewriteDockerfile_EmptyContent() {
+	tempDir, err := os.MkdirTemp("", "devpod-test-features-")
+	suite.Require().NoError(err)
+	defer os.RemoveAll(tempDir)
+
+	// Empty Dockerfile content (simulates image-based config)
+	dockerfileContent := ""
+
+	extendedBuildInfo := &feature.ExtendedBuildInfo{
+		FeaturesBuildInfo: &feature.BuildInfo{
+			FeaturesFolder:          tempDir,
+			DockerfileContent:       "\nRUN echo 'features installed'",
+			DockerfilePrefixContent: "# Features prefix\n",
+			BuildArgs:               map[string]string{},
+		},
+	}
+
+	result, err := RewriteDockerfile(dockerfileContent, extendedBuildInfo)
+	suite.Require().NoError(err)
+
+	// Verify the result path is within the features folder
+	expectedPath := filepath.Join(tempDir, "Dockerfile-with-features")
+	suite.Equal(expectedPath, result)
+
+	// Verify the file was actually written
+	content, err := os.ReadFile(result)
+	suite.Require().NoError(err)
+
+	// Should contain the features prefix
+	suite.Contains(string(content), "# Features prefix")
+	// Should contain the features content
+	suite.Contains(string(content), "RUN echo 'features installed'")
+	// Should NOT have double newlines from empty dockerfile content
+	suite.NotContains(string(content), "\n\n")
+}
+
+// Test for only syntax directive - When Dockerfile only has "# syntax=...",
+// the syntax directive should not be duplicated.
+func (suite *OptionsTestSuite) TestRewriteDockerfile_OnlySyntaxDirective() {
+	tempDir, err := os.MkdirTemp("", "devpod-test-features-")
+	suite.Require().NoError(err)
+	defer os.RemoveAll(tempDir)
+
+	// Dockerfile with only syntax directive
+	dockerfileContent := "# syntax=docker/dockerfile:1"
+
+	extendedBuildInfo := &feature.ExtendedBuildInfo{
+		FeaturesBuildInfo: &feature.BuildInfo{
+			FeaturesFolder:          tempDir,
+			DockerfileContent:       "\nRUN echo 'features installed'",
+			DockerfilePrefixContent: "# Features prefix\n",
+			BuildArgs:               map[string]string{},
+		},
+	}
+
+	result, err := RewriteDockerfile(dockerfileContent, extendedBuildInfo)
+	suite.Require().NoError(err)
+
+	// Verify the file was written
+	content, err := os.ReadFile(result)
+	suite.Require().NoError(err)
+
+	// Should contain the features prefix
+	suite.Contains(string(content), "# Features prefix")
+	// Should contain the features content
+	suite.Contains(string(content), "RUN echo 'features installed'")
+	// Should NOT have syntax directive (it should be removed by RemoveSyntaxVersion)
+	suite.NotContains(string(content), "# syntax=")
+	// Should NOT have duplicate syntax directive in the output
+	suite.Equal(0, strings.Count(string(content), "# syntax="))
+}
+
+// Test for dockerfile with FROM - Standard case with FROM instruction (should work correctly).
+// This verifies the FROM instruction is preserved after adding features.
+func (suite *OptionsTestSuite) TestRewriteDockerfile_WithFromInstruction() {
+	tempDir, err := os.MkdirTemp("", "devpod-test-features-")
+	suite.Require().NoError(err)
+	defer os.RemoveAll(tempDir)
+
+	// Standard Dockerfile with FROM instruction
+	dockerfileContent := `FROM alpine:latest
+RUN echo "hello"
+`
+
+	extendedBuildInfo := &feature.ExtendedBuildInfo{
+		FeaturesBuildInfo: &feature.BuildInfo{
+			FeaturesFolder:          tempDir,
+			DockerfileContent:       "\nRUN echo 'features installed'",
+			DockerfilePrefixContent: "# Features prefix\n",
+			BuildArgs:               map[string]string{},
+		},
+	}
+
+	result, err := RewriteDockerfile(dockerfileContent, extendedBuildInfo)
+	suite.Require().NoError(err)
+
+	// Verify the result path
+	expectedPath := filepath.Join(tempDir, "Dockerfile-with-features")
+	suite.Equal(expectedPath, result)
+
+	// Verify the file was actually written
+	content, err := os.ReadFile(result)
+	suite.Require().NoError(err)
+
+	// Should contain all expected parts
+	suite.Contains(string(content), "# Features prefix")
+	suite.Contains(string(content), "FROM alpine:latest")
+	suite.Contains(string(content), "RUN echo 'features installed'")
+}

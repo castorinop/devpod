@@ -179,11 +179,20 @@ func RewriteDockerfile(
 
 		// rewrite dockerfile
 		finalDockerfileContent := dockerfile.RemoveSyntaxVersion(dockerfileContent)
-		finalDockerfileContent = strings.TrimSpace(strings.Join([]string{
-			featureBuildInfo.DockerfilePrefixContent,
-			strings.TrimSpace(finalDockerfileContent),
-			featureBuildInfo.DockerfileContent,
-		}, "\n"))
+		finalDockerfileContent = strings.TrimSpace(finalDockerfileContent)
+
+		// Build the final content, filtering out empty parts to avoid extra newlines
+		var parts []string
+		if featureBuildInfo.DockerfilePrefixContent != "" {
+			parts = append(parts, strings.TrimSpace(featureBuildInfo.DockerfilePrefixContent))
+		}
+		if finalDockerfileContent != "" {
+			parts = append(parts, finalDockerfileContent)
+		}
+		if featureBuildInfo.DockerfileContent != "" {
+			parts = append(parts, strings.TrimSpace(featureBuildInfo.DockerfileContent))
+		}
+		finalDockerfileContent = strings.Join(parts, "\n")
 
 		// write dockerfile with features
 		finalDockerfilePath := filepath.Join(featureBuildInfo.FeaturesFolder, "Dockerfile-with-features")
