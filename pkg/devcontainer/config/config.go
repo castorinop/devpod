@@ -346,6 +346,7 @@ type PortAttribute struct {
 type DevPodCustomizations struct {
 	PrebuildRepository         types.StrArray    `json:"prebuildRepository,omitempty"`
 	FeatureDownloadHTTPHeaders map[string]string `json:"featureDownloadHTTPHeaders,omitempty"`
+	MultiStageFeatures         bool              `json:"multiStageFeatures,omitempty"`
 }
 
 type VSCodeCustomizations struct {

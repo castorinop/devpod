@@ -20,20 +20,6 @@ import (
 var featureSafeIDRegex1 = regexp.MustCompile(`[^\w_]`)
 var featureSafeIDRegex2 = regexp.MustCompile(`^[\d_]+`)
 
-const FEATURE_BASE_DOCKERFILE = `
-FROM $_DEV_CONTAINERS_BASE_IMAGE AS dev_containers_target_stage
-
-USER root
-
-COPY ./` + config.DevPodContextFeatureFolder + `/ /tmp/build-features/
-RUN chmod -R 0755 /tmp/build-features && ls /tmp/build-features
-
-#{featureLayer}
-
-ARG _DEV_CONTAINERS_IMAGE_USER=root
-USER $_DEV_CONTAINERS_IMAGE_USER
-`
-
 type ExtendedBuildInfo struct {
 	Features          []*config.FeatureSet
 	FeaturesBuildInfo *BuildInfo
@@ -78,7 +64,10 @@ func GetExtendedBuildInfo(ctx *config.SubstitutionContext, imageBuildInfo *confi
 	effectiveImageBuildInfo := *imageBuildInfo
 	effectiveImageBuildInfo.Metadata = mergedImageMetadataConfig
 
-	buildInfo, err := getFeatureBuildOptions(contextPath, &effectiveImageBuildInfo, target, features)
+	// Check if multi-stage features is enabled via devcontainer.json customizations
+	multiStageFeatures := config.GetDevPodCustomizations(devContainerConfig.Config).MultiStageFeatures
+
+	buildInfo, err := getFeatureBuildOptions(contextPath, &effectiveImageBuildInfo, target, features, multiStageFeatures)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +80,41 @@ func GetExtendedBuildInfo(ctx *config.SubstitutionContext, imageBuildInfo *confi
 	}, nil
 }
 
-func getFeatureBuildOptions(contextPath string, imageBuildInfo *config.ImageBuildInfo, target string, features []*config.FeatureSet) (*BuildInfo, error) {
+// buildSingleStageDockerfile generates the original single-stage Dockerfile
+// where all features are installed sequentially in the same layer.
+func buildSingleStageDockerfile(containerUser, remoteUser string, features []*config.FeatureSet) string {
+	result := `RUN \
+echo "_CONTAINER_USER_HOME=$(getent passwd ` + containerUser + ` | cut -d: -f6)" >> /tmp/build-features/devcontainer-features.builtin.env && \
+echo "_REMOTE_USER_HOME=$(getent passwd ` + remoteUser + ` | cut -d: -f6)" >> /tmp/build-features/devcontainer-features.builtin.env
+
+`
+	for i, feature := range features {
+		result += generateContainerEnvs(feature)
+		result += fmt.Sprintf(`
+RUN cd /tmp/build-features/%d \
+&& chmod +x ./devcontainer-features-install.sh \
+&& ./devcontainer-features-install.sh
+
+`, i)
+	}
+
+	return result
+}
+
+// generateContainerEnvs generates ENV statements for a feature's container env variables
+func generateContainerEnvs(feature *config.FeatureSet) string {
+	result := []string{}
+	if len(feature.Config.ContainerEnv) == 0 {
+		return ""
+	}
+
+	for k, v := range feature.Config.ContainerEnv {
+		result = append(result, fmt.Sprintf("ENV %s=%s", k, v))
+	}
+	return strings.Join(result, "\n")
+}
+
+func getFeatureBuildOptions(contextPath string, imageBuildInfo *config.ImageBuildInfo, target string, features []*config.FeatureSet, multiStageFeatures bool) (*BuildInfo, error) {
 	containerUser, remoteUser := findContainerUsers(imageBuildInfo.Metadata, "", imageBuildInfo.User)
 
 	// copy features
@@ -108,8 +131,14 @@ _REMOTE_USER=`+remoteUser+"\n"), 0600)
 		return nil, err
 	}
 
-	// prepare dockerfile
-	dockerfileContent := strings.ReplaceAll(FEATURE_BASE_DOCKERFILE, "#{featureLayer}", getFeatureLayers(containerUser, remoteUser, features))
+	// Build the Dockerfile - either multi-stage or single-stage based on flag
+	var dockerfileContent string
+	if multiStageFeatures {
+		dockerfileContent = buildMultiStageDockerfile(containerUser, remoteUser, features, featureFolder)
+	} else {
+		dockerfileContent = buildSingleStageDockerfile(containerUser, remoteUser, features)
+	}
+
 	// get build syntax from Dockerfile or use default
 	syntax := "docker.io/docker/dockerfile:1.4"
 	if imageBuildInfo.Dockerfile != nil && imageBuildInfo.Dockerfile.Syntax != "" {
@@ -129,6 +158,124 @@ ARG _DEV_CONTAINERS_BASE_IMAGE=placeholder`, syntax)
 			"_DEV_CONTAINERS_IMAGE_USER": imageBuildInfo.User,
 		},
 	}, nil
+}
+
+// buildMultiStageDockerfile generates a multi-stage Dockerfile where each feature
+// is a separate stage starting from the base image, enabling better layer caching.
+// If a feature has dependencies, it copies from the dependent feature stages.
+func buildMultiStageDockerfile(containerUser, remoteUser string, features []*config.FeatureSet, featureFolder string) string {
+	var stages []string
+	var copyFeatures []string
+
+	// Generate a map of feature index by normalized ID for dependency resolution
+	featureIndexMap := make(map[string]int)
+	for i, f := range features {
+		featureIndexMap[normalizeFeatureID(f.ConfigID)] = i
+	}
+
+	// Generate a stage for each feature
+	for i, feature := range features {
+		stageName := getFeatureStageName(i)
+
+		// Determine which stages this feature depends on
+		deps := getFeatureDependencies(feature, features, featureIndexMap)
+
+		// Build the feature stage
+		stage := buildFeatureStage(i, feature, featureFolder, deps)
+		stages = append(stages, stage)
+
+		// Add to integration stage copy list
+		copyFeatures = append(copyFeatures, fmt.Sprintf("COPY --from=%s / /", stageName))
+	}
+
+	// Build the integration stage
+	integrationStage := buildIntegrationStage(containerUser, copyFeatures)
+	stages = append(stages, integrationStage)
+
+	return strings.Join(stages, "\n\n")
+}
+
+// getFeatureStageName returns the stage name for a feature at given index
+func getFeatureStageName(index int) string {
+	return fmt.Sprintf("feature-%d", index)
+}
+
+// getFeatureDependencies returns the indices of features that the given feature depends on
+func getFeatureDependencies(feature *config.FeatureSet, features []*config.FeatureSet, featureIndexMap map[string]int) []int {
+	var deps []int
+
+	// Check hard dependencies (dependsOn)
+	for depID := range feature.Config.DependsOn {
+		if depIndex, ok := featureIndexMap[normalizeFeatureID(depID)]; ok {
+			deps = append(deps, depIndex)
+		}
+	}
+
+	return deps
+}
+
+// buildFeatureStage generates a Dockerfile stage for a single feature
+func buildFeatureStage(index int, feature *config.FeatureSet, featureFolder string, deps []int) string {
+	stageName := getFeatureStageName(index)
+
+	var sb strings.Builder
+
+	// Start with FROM base
+	sb.WriteString(fmt.Sprintf("FROM $_DEV_CONTAINERS_BASE_IMAGE AS %s\n", stageName))
+
+	// If there are dependencies, copy from them first
+	if len(deps) > 0 {
+		for _, depIdx := range deps {
+			sb.WriteString(fmt.Sprintf("COPY --from=%s / /\n", getFeatureStageName(depIdx)))
+		}
+	}
+
+	// Add USER root
+	sb.WriteString("USER root\n")
+
+	// Copy this feature's files
+	sb.WriteString(fmt.Sprintf("COPY ./%s/%d/ /tmp/build-features/%d/\n",
+		config.DevPodContextFeatureFolder, index, index))
+
+	// Add environment variables from the feature
+	for k, v := range feature.Config.ContainerEnv {
+		sb.WriteString(fmt.Sprintf("ENV %s=%s\n", k, v))
+	}
+
+	// Run the feature install script
+	sb.WriteString(fmt.Sprintf("RUN chmod -R 0755 /tmp/build-features/%d && "+
+		"cd /tmp/build-features/%d && "+
+		"chmod +x ./devcontainer-features-install.sh && "+
+		"./devcontainer-features-install.sh\n", index, index))
+
+	// Restore to the configured user
+	sb.WriteString("USER $_DEV_CONTAINERS_IMAGE_USER\n")
+
+	return sb.String()
+}
+
+// buildIntegrationStage generates the final integration stage that combines all features
+func buildIntegrationStage(containerUser string, copyFeatures []string) string {
+	var sb strings.Builder
+
+	sb.WriteString("FROM $_DEV_CONTAINERS_BASE_IMAGE AS dev_containers_target_stage\n")
+	sb.WriteString("USER root\n")
+
+	// Copy from all feature stages
+	for _, copyStmt := range copyFeatures {
+		sb.WriteString(copyStmt + "\n")
+	}
+
+	// Write the builtin env with home directories
+	sb.WriteString(fmt.Sprintf("RUN "+
+		"echo \"_CONTAINER_USER_HOME=$(getent passwd %s | cut -d: -f6)\" >> /tmp/build-features/devcontainer-features.builtin.env && "+
+		"echo \"_REMOTE_USER_HOME=$(getent passwd %s | cut -d: -f6)\" >> /tmp/build-features/devcontainer-features.builtin.env\n",
+		containerUser, containerUser))
+
+	sb.WriteString("ARG _DEV_CONTAINERS_IMAGE_USER=root\n")
+	sb.WriteString("USER $_DEV_CONTAINERS_IMAGE_USER\n")
+
+	return sb.String()
 }
 
 func copyFeaturesToDestination(features []*config.FeatureSet, targetDir string) error {
@@ -167,37 +314,6 @@ func copyFeaturesToDestination(features []*config.FeatureSet, targetDir string) 
 
 func getFeatureSafeID(featureID string) string {
 	return strings.ToUpper(featureSafeIDRegex2.ReplaceAllString(featureSafeIDRegex1.ReplaceAllString(featureID, "_"), "_"))
-}
-
-func getFeatureLayers(containerUser, remoteUser string, features []*config.FeatureSet) string {
-	result := `RUN \
-echo "_CONTAINER_USER_HOME=$(getent passwd ` + containerUser + ` | cut -d: -f6)" >> /tmp/build-features/devcontainer-features.builtin.env && \
-echo "_REMOTE_USER_HOME=$(getent passwd ` + remoteUser + ` | cut -d: -f6)" >> /tmp/build-features/devcontainer-features.builtin.env
-
-`
-	for i, feature := range features {
-		result += generateContainerEnvs(feature)
-		result += `
-RUN cd /tmp/build-features/` + strconv.Itoa(i) + ` \
-&& chmod +x ./devcontainer-features-install.sh \
-&& ./devcontainer-features-install.sh
-
-`
-	}
-
-	return result
-}
-
-func generateContainerEnvs(feature *config.FeatureSet) string {
-	result := []string{}
-	if len(feature.Config.ContainerEnv) == 0 {
-		return ""
-	}
-
-	for k, v := range feature.Config.ContainerEnv {
-		result = append(result, fmt.Sprintf("ENV %s=%s", k, v))
-	}
-	return strings.Join(result, "\n")
 }
 
 func findContainerUsers(baseImageMetadata *config.ImageMetadataConfig, composeServiceUser, imageUser string) (string, string) {
