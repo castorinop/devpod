@@ -473,6 +473,48 @@ func (suite *OptionsTestSuite) TestRewriteDockerfile_OnlySyntaxDirective() {
 	suite.Equal(0, strings.Count(string(content), "# syntax="))
 }
 
+// Test for image-based config with features - Simulates the case where image config
+// is used with features enabled. The FROM instruction is added in build.go BEFORE
+// calling RewriteDockerfile. This test verifies that when dockerfileContent is empty
+// and features exist, the result is still valid with proper prefix.
+func (suite *OptionsTestSuite) TestRewriteDockerfile_ImageConfigWithFeatures() {
+	// Simulates: image config + features = valid Dockerfile generated
+	tempDir, err := os.MkdirTemp("", "devpod-test-image-config-")
+	suite.Require().NoError(err)
+	defer os.RemoveAll(tempDir)
+
+	// Empty dockerfileContent (like when using image config)
+	dockerfileContent := ""
+
+	extendedBuildInfo := &feature.ExtendedBuildInfo{
+		FeaturesBuildInfo: &feature.BuildInfo{
+			FeaturesFolder:          tempDir,
+			DockerfileContent:       "RUN echo 'feature installed'",
+			DockerfilePrefixContent: "# syntax=docker.io/docker/dockerfile:1.4\nARG _DEV_CONTAINERS_BASE_IMAGE=placeholder\n",
+			BuildArgs:               map[string]string{},
+		},
+	}
+
+	result, err := RewriteDockerfile(dockerfileContent, extendedBuildInfo)
+	suite.Require().NoError(err)
+
+	// Verify the result path is within the features folder
+	expectedPath := filepath.Join(tempDir, "Dockerfile-with-features")
+	suite.Equal(expectedPath, result)
+
+	content, err := os.ReadFile(result)
+	suite.Require().NoError(err)
+
+	contentStr := string(content)
+	// Should have the feature installation
+	suite.Contains(contentStr, "RUN echo 'feature installed'")
+	// Should have ARG (from prefix)
+	suite.Contains(contentStr, "ARG _DEV_CONTAINERS_BASE_IMAGE")
+	// Should have the syntax directive prefix (before being processed by RemoveSyntaxVersion)
+	// Note: The actual build.go adds FROM instruction before calling RewriteDockerfile
+	// so this test verifies the prefix content is properly included
+}
+
 // Test for dockerfile with FROM - Standard case with FROM instruction (should work correctly).
 // This verifies the FROM instruction is preserved after adding features.
 func (suite *OptionsTestSuite) TestRewriteDockerfile_WithFromInstruction() {

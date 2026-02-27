@@ -447,7 +447,14 @@ func dockerlessFallback(
 	if err != nil {
 		return nil, fmt.Errorf("create devpod folder: %w", err)
 	}
-
+	// If dockerfileContent is empty (image-based config) and we have features,
+	// we need to add a FROM instruction using the imageBase
+	if extendedBuildInfo != nil && extendedBuildInfo.FeaturesBuildInfo != nil && dockerfileContent == "" {
+		imageBase := parsedConfig.Config.Image
+		if imageBase != "" {
+			dockerfileContent = fmt.Sprintf("FROM %s AS %s\n", imageBase, config.DockerfileDefaultTarget)
+		}
+	}
 	// build dockerfile
 	devPodDockerfile, err := build.RewriteDockerfile(dockerfileContent, extendedBuildInfo)
 	if err != nil {
