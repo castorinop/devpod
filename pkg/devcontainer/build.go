@@ -487,11 +487,8 @@ func getContainerContextAndDockerfile(localWorkspaceFolder, containerWorkspaceFo
 }
 
 func cleanupBuildInformation(c *config.DevContainerConfig) {
-	// Skip cleanup if DEVPOD_DEBUG is set - allows inspecting .devpod-internal folder after failed builds
-	if os.Getenv("DEVPOD_DEBUG") == "1" {
-		return
-	}
-
-	contextPath := config.GetContextPath(c)
-	_ = os.RemoveAll(filepath.Join(contextPath, config.DevPodContextFeatureFolder))
+	// Disabled: keep .devpod-internal folder for diagnostics after build
+	// To enable cleanup, remove this function or add your cleanup logic
+	// contextPath := config.GetContextPath(c)
+	// _ = os.RemoveAll(filepath.Join(contextPath, config.DevPodContextFeatureFolder))
 }
