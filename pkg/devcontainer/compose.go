@@ -543,7 +543,13 @@ func (r *runner) buildAndExtendDockerCompose(
 			extendedDockerfileContent,
 		)
 
-		defer func() { _ = os.RemoveAll(filepath.Dir(extendedDockerfilePath)) }()
+		defer func() {
+			// Skip cleanup if DEVPOD_DEBUG is set - allows inspecting .devpod-internal folder after failed builds
+			if os.Getenv("DEVPOD_DEBUG") == "1" {
+				return
+			}
+			_ = os.RemoveAll(filepath.Dir(extendedDockerfilePath))
+		}()
 
 		// Write the final docker-compose referencing the modified Dockerfile or Image
 		dockerComposeFilePath, err = r.extendedDockerComposeBuild(
