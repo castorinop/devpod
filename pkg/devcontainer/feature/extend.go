@@ -65,7 +65,10 @@ func GetExtendedBuildInfo(ctx *config.SubstitutionContext, imageBuildInfo *confi
 	effectiveImageBuildInfo.Metadata = mergedImageMetadataConfig
 
 	// Check if multi-stage features is enabled via devcontainer.json customizations
-	multiStageFeatures := config.GetDevPodCustomizations(devContainerConfig.Config).MultiStageFeatures
+	multiStageFeatures := true
+	if !config.GetDevPodCustomizations(devContainerConfig.Config).MultiStageFeatures {
+		multiStageFeatures = false
+	}
 
 	buildInfo, err := getFeatureBuildOptions(contextPath, &effectiveImageBuildInfo, target, features, multiStageFeatures)
 	if err != nil {
