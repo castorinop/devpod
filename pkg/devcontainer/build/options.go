@@ -108,7 +108,7 @@ func NewOptions(params NewOptionsParams) (*BuildOptions, error) {
 	if params.ExtendedBuildInfo != nil && params.ExtendedBuildInfo.FeaturesBuildInfo != nil && dockerfileContent == "" {
 		imageBase := params.ParsedConfig.Config.Image
 		if imageBase != "" {
-			dockerfileContent = fmt.Sprintf("FROM %s AS %s\n", imageBase, config.DockerfileDefaultTarget)
+			dockerfileContent = fmt.Sprintf("FROM %s AS %s\n", imageBase, "dev_containers_target_stage")
 		}
 	}
 
