@@ -102,7 +102,17 @@ func NewOptions(params NewOptionsParams) (*BuildOptions, error) {
 	buildOptions.CliOpts = params.ParsedConfig.Config.GetOptions()
 
 	// get extended build info
-	buildOptions.Dockerfile, err = RewriteDockerfile(params.DockerfileContent, params.ExtendedBuildInfo)
+	// If dockerfileContent is empty (image-based config) and we have features,
+	// we need to add a FROM instruction using the image from config
+	dockerfileContent := params.DockerfileContent
+	if params.ExtendedBuildInfo != nil && params.ExtendedBuildInfo.FeaturesBuildInfo != nil && dockerfileContent == "" {
+		imageBase := params.ParsedConfig.Config.Image
+		if imageBase != "" {
+			dockerfileContent = fmt.Sprintf("FROM %s AS %s\n", imageBase, config.DockerfileDefaultTarget)
+		}
+	}
+
+	buildOptions.Dockerfile, err = RewriteDockerfile(dockerfileContent, params.ExtendedBuildInfo)
 	if err != nil {
 		return nil, err
 	} else if buildOptions.Dockerfile == "" {
