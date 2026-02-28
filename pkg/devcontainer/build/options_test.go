@@ -552,3 +552,43 @@ RUN echo "hello"
 	suite.Contains(string(content), "FROM alpine:latest")
 	suite.Contains(string(content), "RUN echo 'features installed'")
 }
+
+// Test for multi-stage Dockerfile generation with image config
+func (suite *OptionsTestSuite) TestRewriteDockerfile_MultiStageWithImageConfig() {
+	// When using image config + features, should generate Dockerfile with FROM
+	tempDir, err := os.MkdirTemp("", "devpod-test-multistage-")
+	suite.Require().NoError(err)
+	defer os.RemoveAll(tempDir)
+
+	// Empty dockerfileContent (image config)
+	dockerfileContent := ""
+
+	extendedBuildInfo := &feature.ExtendedBuildInfo{
+		FeaturesBuildInfo: &feature.BuildInfo{
+			FeaturesFolder:          tempDir,
+			DockerfileContent:       "RUN echo 'feature installed'",
+			DockerfilePrefixContent: "# syntax=docker.io/docker/dockerfile:1.4\nARG _DEV_CONTAINERS_BASE_IMAGE=placeholder\n",
+			OverrideTarget:          "dev_containers_target_stage",
+			BuildArgs: map[string]string{
+				"_DEV_CONTAINERS_BASE_IMAGE": "ubuntu:22.04",
+			},
+		},
+	}
+
+	result, err := RewriteDockerfile(dockerfileContent, extendedBuildInfo)
+	suite.Require().NoError(err)
+
+	content, err := os.ReadFile(result)
+	suite.Require().NoError(err)
+
+	contentStr := string(content)
+
+	// Should have syntax directive
+	suite.Contains(contentStr, "# syntax=docker.io/docker/dockerfile:1.4")
+
+	// Should have the FROM we added for image config
+	suite.Contains(contentStr, "FROM ubuntu:22.04 AS dev_containers_target_stage")
+
+	// Should have feature installation
+	suite.Contains(contentStr, "RUN echo 'feature installed'")
+}
