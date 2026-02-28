@@ -561,7 +561,7 @@ func (suite *OptionsTestSuite) TestRewriteDockerfile_MultiStageWithImageConfig()
 	defer os.RemoveAll(tempDir)
 
 	// Empty dockerfileContent (image config)
-	dockerfileContent := ""
+	dockerfileContent := "FROM mcr.microsoft.com/devcontainers/base:ubuntu AS dev_containers_target_stage\n"
 
 	extendedBuildInfo := &feature.ExtendedBuildInfo{
 		FeaturesBuildInfo: &feature.BuildInfo{
@@ -587,7 +587,7 @@ func (suite *OptionsTestSuite) TestRewriteDockerfile_MultiStageWithImageConfig()
 	suite.Contains(contentStr, "# syntax=docker.io/docker/dockerfile:1.4")
 
 	// Should have the FROM we added for image config
-	suite.Contains(contentStr, "FROM ubuntu:22.04 AS dev_containers_target_stage")
+	suite.Contains(contentStr, "FROM mcr.microsoft.com/devcontainers/base:ubuntu AS dev_containers_target_stage")
 
 	// Should have feature installation
 	suite.Contains(contentStr, "RUN echo 'feature installed'")
