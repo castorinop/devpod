@@ -344,8 +344,20 @@ type PortAttribute struct {
 }
 
 type DevPodCustomizations struct {
-	PrebuildRepository         types.StrArray    `json:"prebuildRepository,omitempty"`
-	FeatureDownloadHTTPHeaders map[string]string `json:"featureDownloadHTTPHeaders,omitempty"`
+	PrebuildRepository          types.StrArray        `json:"prebuildRepository,omitempty"`
+	FeatureDownloadHTTPHeaders map[string]string     `json:"featureDownloadHTTPHeaders,omitempty"`
+	LayerOptimization          *LayerOptimization    `json:"layerOptimization,omitempty"`
+}
+
+type LayerOptimization struct {
+	// Enabled enables layer optimization for multi-stage Docker builds
+	Enabled bool `json:"enabled,omitempty"`
+	// HeavyThresholdBytes features larger than this are considered "heavy" (default: 500MB)
+	HeavyThresholdBytes int64 `json:"heavyThresholdBytes,omitempty"`
+	// HeavyFeatureIDs is a list of known heavy features to separate into layers
+	HeavyFeatureIDs []string `json:"heavyFeatureIds,omitempty"`
+	// BaseLayerIDs is a list of feature IDs that should be in base layer
+	BaseLayerIDs []string `json:"baseLayerIds,omitempty"`
 }
 
 type VSCodeCustomizations struct {
