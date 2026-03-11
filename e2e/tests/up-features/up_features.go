@@ -368,4 +368,24 @@ var _ = ginkgo.Describe("testing up command", ginkgo.Label("up-features", "suite
 		framework.ExpectEqual(strings.TrimSpace(out), "ubuntu")
 	}, ginkgo.SpecTimeout(framework.GetTimeout()))
 
+	ginkgo.It("should build with layer optimization enabled", ginkgo.Label("features", "layer-optimization"), func(ctx context.Context) {
+		f, err := setupDockerProvider(initialDir+"/bin", "docker")
+		framework.ExpectNoError(err)
+
+		tempDir, err := framework.CopyToTempDir("tests/up-features/testdata/docker-features-layer-optimization")
+		framework.ExpectNoError(err)
+		ginkgo.DeferCleanup(framework.CleanupTempDir, initialDir, tempDir)
+
+		wsName := filepath.Base(tempDir)
+		ginkgo.DeferCleanup(f.DevPodWorkspaceDelete, context.Background(), wsName)
+
+		err = f.DevPodUp(ctx, tempDir)
+		framework.ExpectNoError(err)
+
+		// Verify the feature was installed (layer optimization should work the same as single-stage)
+		out, err := f.DevPodSSH(ctx, wsName, "cat /tmp/simple-feature-installed.txt")
+		framework.ExpectNoError(err)
+		framework.ExpectEqual(strings.TrimSpace(out), "simple-feature-installed")
+	}, ginkgo.SpecTimeout(framework.GetTimeout()))
+
 })

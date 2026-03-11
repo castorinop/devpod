@@ -1,0 +1,14 @@
+{
+  "name": "layer-optimization-test",
+  "image": "mcr.microsoft.com/devcontainers/base:alpine",
+  "features": {
+    "./features/simple": {}
+  },
+  "customizations": {
+    "devpod": {
+      "layerOptimization": {
+        "enabled": true
+      }
+    }
+  }
+}
