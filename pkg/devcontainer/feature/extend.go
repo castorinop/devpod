@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/sirupsen/logrus"
 	"github.com/skevetter/devpod/pkg/copy"
 	"github.com/skevetter/devpod/pkg/devcontainer/config"
 	"github.com/skevetter/devpod/pkg/devcontainer/graph"
@@ -34,12 +35,96 @@ ARG _DEV_CONTAINERS_IMAGE_USER=root
 USER $_DEV_CONTAINERS_IMAGE_USER
 `
 
+// =============================================================================
+// Layer Optimization Configuration
+// =============================================================================
+
+// LayerConfig holds configuration for layer optimization
+type LayerConfig struct {
+	// EnableLayerOptimization enables the multi-stage build with layer optimization
+	EnableLayerOptimization bool
+	// HeavyThresholdBytes features larger than this are considered "heavy"
+	HeavyThresholdBytes int64
+	// HeavyFeatureIDs is a list of known heavy features
+	HeavyFeatureIDs []string
+	// BaseLayerIDs is a list of feature IDs that should be in base layer
+	BaseLayerIDs []string
+}
+
+const (
+	// EnvLayerOptimization is the environment variable to enable layer optimization
+	EnvLayerOptimization = "DEVPOD_LAYER_OPTIMIZATION"
+	// EnvHeavyThresholdBytes is the environment variable for heavy threshold in bytes
+	EnvHeavyThresholdBytes = "DEVPOD_HEAVY_THRESHOLD_BYTES"
+	// EnvHeavyFeatureIDs is the environment variable for comma-separated heavy feature IDs
+	EnvHeavyFeatureIDs = "DEVPOD_HEAVY_FEATURE_IDS"
+	// EnvBaseLayerIDs is the environment variable for comma-separated base layer feature IDs
+	EnvBaseLayerIDs = "DEVPOD_BASE_LAYER_IDS"
+)
+
+// DefaultLayerConfig returns default layer configuration (disabled by default)
+func DefaultLayerConfig() LayerConfig {
+	return LayerConfig{
+		HeavyThresholdBytes:     500 * 1024 * 1024, // 500MB
+		HeavyFeatureIDs:         []string{},
+		BaseLayerIDs:            []string{},
+		EnableLayerOptimization: false, // Disabled by default for backward compatibility
+	}
+}
+
+// GetLayerConfig returns layer configuration from devcontainer.json customizations
+// and environment variables. ENV variables take precedence over config.
+func GetLayerConfig(devPodConfig *config.DevPodCustomizations) LayerConfig {
+	cfg := DefaultLayerConfig()
+
+	// First, load from devcontainer.json config
+	if devPodConfig != nil && devPodConfig.LayerOptimization != nil {
+		layerOpt := devPodConfig.LayerOptimization
+		if layerOpt.Enabled {
+			cfg.EnableLayerOptimization = layerOpt.Enabled
+		}
+		if layerOpt.HeavyThresholdBytes > 0 {
+			cfg.HeavyThresholdBytes = layerOpt.HeavyThresholdBytes
+		}
+		if len(layerOpt.HeavyFeatureIDs) > 0 {
+			cfg.HeavyFeatureIDs = layerOpt.HeavyFeatureIDs
+		}
+		if len(layerOpt.BaseLayerIDs) > 0 {
+			cfg.BaseLayerIDs = layerOpt.BaseLayerIDs
+		}
+	}
+
+	// Then, override with ENV variables (they take precedence)
+	if envValue := os.Getenv(EnvLayerOptimization); envValue != "" {
+		cfg.EnableLayerOptimization = strings.ToLower(envValue) == "true" || envValue == "1"
+	}
+
+	if envValue := os.Getenv(EnvHeavyThresholdBytes); envValue != "" {
+		if threshold, err := strconv.ParseInt(envValue, 10, 64); err == nil && threshold > 0 {
+			cfg.HeavyThresholdBytes = threshold
+		}
+	}
+
+	if envValue := os.Getenv(EnvHeavyFeatureIDs); envValue != "" {
+		cfg.HeavyFeatureIDs = strings.Split(envValue, ",")
+	}
+
+	if envValue := os.Getenv(EnvBaseLayerIDs); envValue != "" {
+		cfg.BaseLayerIDs = strings.Split(envValue, ",")
+	}
+
+	return cfg
+}
+
 type ExtendedBuildInfo struct {
 	Features          []*config.FeatureSet
 	FeaturesBuildInfo *BuildInfo
 
 	MetadataConfig *config.ImageMetadataConfig
 	MetadataLabel  string
+
+	// LayerConfig contains the layer optimization configuration
+	LayerConfig LayerConfig
 }
 
 type BuildInfo struct {
@@ -48,6 +133,8 @@ type BuildInfo struct {
 	OverrideTarget          string
 	DockerfilePrefixContent string
 	BuildArgs               map[string]string
+	// BaseImage is the base image for multi-stage feature builds
+	BaseImage string
 }
 
 func GetExtendedBuildInfo(ctx *config.SubstitutionContext, imageBuildInfo *config.ImageBuildInfo, target string, devContainerConfig *config.SubstitutedConfig, log log.Logger, forceBuild bool) (*ExtendedBuildInfo, error) {
@@ -78,7 +165,27 @@ func GetExtendedBuildInfo(ctx *config.SubstitutionContext, imageBuildInfo *confi
 	effectiveImageBuildInfo := *imageBuildInfo
 	effectiveImageBuildInfo.Metadata = mergedImageMetadataConfig
 
-	buildInfo, err := getFeatureBuildOptions(contextPath, &effectiveImageBuildInfo, target, features)
+	// Get layer optimization config from devcontainer.json and ENV
+	devPodConfig := config.GetDevPodCustomizations(devContainerConfig.Config)
+	layerCfg := GetLayerConfig(devPodConfig)
+
+	// Debug log for layer optimization
+	if log != nil && layerCfg.EnableLayerOptimization {
+		log.WithFields(logrus.Fields{
+			"enabled":              layerCfg.EnableLayerOptimization,
+			"heavyThresholdBytes":  layerCfg.HeavyThresholdBytes,
+			"heavyFeatureIDs":      layerCfg.HeavyFeatureIDs,
+			"baseLayerIDs":         layerCfg.BaseLayerIDs,
+		}).Debug("Layer optimization enabled")
+	}
+
+	// Determine base image for multi-stage features
+	baseImage := target // default to target (image from devcontainer.json)
+	if imageBuildInfo.Dockerfile != nil && imageBuildInfo.Dockerfile.Raw != "" {
+		baseImage = extractFirstFromImageDockerfile(imageBuildInfo.Dockerfile.Raw)
+	}
+
+	buildInfo, err := getFeatureBuildOptions(contextPath, &effectiveImageBuildInfo, target, baseImage, features, layerCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -88,10 +195,11 @@ func GetExtendedBuildInfo(ctx *config.SubstitutionContext, imageBuildInfo *confi
 		FeaturesBuildInfo: buildInfo,
 		MetadataConfig:    mergedImageMetadataConfig,
 		MetadataLabel:     string(marshalled),
+		LayerConfig:       layerCfg,
 	}, nil
 }
 
-func getFeatureBuildOptions(contextPath string, imageBuildInfo *config.ImageBuildInfo, target string, features []*config.FeatureSet) (*BuildInfo, error) {
+func getFeatureBuildOptions(contextPath string, imageBuildInfo *config.ImageBuildInfo, target, baseImage string, features []*config.FeatureSet, layerCfg LayerConfig) (*BuildInfo, error) {
 	containerUser, remoteUser := findContainerUsers(imageBuildInfo.Metadata, "", imageBuildInfo.User)
 
 	// copy features
@@ -108,8 +216,16 @@ _REMOTE_USER=`+remoteUser+"\n"), 0600)
 		return nil, err
 	}
 
-	// prepare dockerfile
-	dockerfileContent := strings.ReplaceAll(FEATURE_BASE_DOCKERFILE, "#{featureLayer}", getFeatureLayers(containerUser, remoteUser, features))
+	// Build the Dockerfile: single-stage (main) or multi-stage (layer optimization)
+	var dockerfileContent string
+	if layerCfg.EnableLayerOptimization {
+		// Multi-stage build with layer optimization
+		dockerfileContent = buildMultiStageDockerfile(containerUser, remoteUser, baseImage, features, featureFolder)
+	} else {
+		// Single-stage build (main behavior - backward compatible)
+		dockerfileContent = strings.ReplaceAll(FEATURE_BASE_DOCKERFILE, "#{featureLayer}", getFeatureLayers(containerUser, remoteUser, features))
+	}
+
 	// get build syntax from Dockerfile or use default
 	syntax := "docker.io/docker/dockerfile:1.4"
 	if imageBuildInfo.Dockerfile != nil && imageBuildInfo.Dockerfile.Syntax != "" {
@@ -124,8 +240,9 @@ ARG _DEV_CONTAINERS_BASE_IMAGE=placeholder`, syntax)
 		DockerfileContent:       dockerfileContent,
 		DockerfilePrefixContent: dockerfilePrefix,
 		OverrideTarget:          "dev_containers_target_stage",
+		BaseImage:               baseImage,
 		BuildArgs: map[string]string{
-			"_DEV_CONTAINERS_BASE_IMAGE": target,
+			"_DEV_CONTAINERS_BASE_IMAGE": baseImage,
 			"_DEV_CONTAINERS_IMAGE_USER": imageBuildInfo.User,
 		},
 	}, nil
@@ -186,6 +303,152 @@ RUN cd /tmp/build-features/` + strconv.Itoa(i) + ` \
 	}
 
 	return result
+}
+
+// =============================================================================
+// Multi-Stage Build Functions (Layer Optimization)
+// =============================================================================
+
+// extractFirstFromImageDockerfile extracts the base image from the first FROM instruction
+// in a Dockerfile. For example, "FROM ubuntu:22.04 AS base" returns "ubuntu:22.04".
+func extractFirstFromImageDockerfile(dockerfileContent string) string {
+	if dockerfileContent == "" {
+		return ""
+	}
+
+	lines := strings.Split(dockerfileContent, "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "FROM ") {
+			// Extract the image part, removing any AS stage name
+			parts := strings.Fields(trimmed[5:]) // Skip "FROM "
+			if len(parts) > 0 {
+				image := parts[0]
+				// Remove any AS stage name if present
+				for i, part := range parts {
+					if strings.ToLower(part) == "as" && i+1 < len(parts) {
+						// This is an AS clause, image is before it
+						break
+					}
+				}
+				return image
+			}
+		}
+	}
+	return ""
+}
+
+// buildMultiStageDockerfile generates a multi-stage Dockerfile where each feature
+// is a separate stage starting from the base image, enabling better layer caching.
+// If a feature has dependencies, it copies from the dependent feature stages.
+func buildMultiStageDockerfile(containerUser, remoteUser, baseImage string, features []*config.FeatureSet, featureFolder string) string {
+	var stages []string
+	var copyFeatures []string
+
+	// Generate a map of feature index by normalized ID for dependency resolution
+	featureIndexMap := make(map[string]int)
+	for i, f := range features {
+		featureIndexMap[normalizeFeatureID(f.ConfigID)] = i
+	}
+
+	// Generate a stage for each feature
+	for i, feature := range features {
+		stageName := getFeatureStageName(i)
+
+		// Determine which stages this feature depends on
+		deps := getFeatureDependencies(feature, features, featureIndexMap)
+
+		// Build the feature stage
+		stage := buildFeatureStage(i, feature, featureFolder, baseImage, deps)
+		stages = append(stages, stage)
+
+		// Add to integration stage copy list
+		copyFeatures = append(copyFeatures, fmt.Sprintf("COPY --from=%s / /", stageName))
+	}
+
+	// Build the integration stage
+	integrationStage := buildIntegrationStage(containerUser, baseImage, copyFeatures)
+	stages = append(stages, integrationStage)
+
+	return strings.Join(stages, "\n\n")
+}
+
+// getFeatureStageName returns the stage name for a feature at given index
+func getFeatureStageName(index int) string {
+	return fmt.Sprintf("feature-%d", index)
+}
+
+// getFeatureDependencies returns the indices of features that the given feature depends on
+func getFeatureDependencies(feature *config.FeatureSet, features []*config.FeatureSet, featureIndexMap map[string]int) []int {
+	var deps []int
+
+	// Check hard dependencies (dependsOn)
+	for depID := range feature.Config.DependsOn {
+		if depIndex, ok := featureIndexMap[normalizeFeatureID(depID)]; ok {
+			deps = append(deps, depIndex)
+		}
+	}
+
+	return deps
+}
+
+// buildFeatureStage generates a Dockerfile stage for a single feature
+func buildFeatureStage(index int, feature *config.FeatureSet, featureFolder, baseImage string, deps []int) string {
+	stageName := getFeatureStageName(index)
+
+	var sb strings.Builder
+
+	// Start with FROM base
+	sb.WriteString(fmt.Sprintf("FROM %s AS %s\n", baseImage, stageName))
+
+	// If there are dependencies, copy from them first
+	if len(deps) > 0 {
+		for _, depIdx := range deps {
+			sb.WriteString(fmt.Sprintf("COPY --from=%s / /\n", getFeatureStageName(depIdx)))
+		}
+	}
+
+	// Copy this feature's files
+	sb.WriteString(fmt.Sprintf("COPY ./%s/%d/ /tmp/build-features/%d/\n",
+		config.DevPodContextFeatureFolder, index, index))
+	sb.WriteString(fmt.Sprintf("COPY ./.devpod-internal/devcontainer-features.builtin.env /tmp/build-features/\n"))
+
+	// Add environment variables from the feature
+	for k, v := range feature.Config.ContainerEnv {
+		sb.WriteString(fmt.Sprintf("ENV %s=%s\n", k, v))
+	}
+
+	// Run the feature install script
+	sb.WriteString(fmt.Sprintf("RUN chmod -R 0755 /tmp/build-features/%d && "+
+		"cd /tmp/build-features/%d && "+
+		"chmod +x ./devcontainer-features-install.sh && "+
+		"./devcontainer-features-install.sh\n", index, index))
+
+	return sb.String()
+}
+
+// buildIntegrationStage generates the final integration stage that combines all features
+func buildIntegrationStage(containerUser, baseImage string, copyFeatures []string) string {
+	var sb strings.Builder
+
+	sb.WriteString(fmt.Sprintf("FROM %s AS dev_containers_target_stage\n", baseImage))
+	sb.WriteString("USER root\n")
+
+	// Copy from all feature stages
+	for _, copyStmt := range copyFeatures {
+		sb.WriteString(copyStmt + "\n")
+	}
+
+	// Write the builtin env with home directories
+	sb.WriteString(fmt.Sprintf("RUN "+
+		"echo \"_CONTAINER_USER_HOME=$(getent passwd %s | cut -d: -f6)\" >> /tmp/build-features/devcontainer-features.builtin.env && "+
+		"echo \"_REMOTE_USER_HOME=$(getent passwd %s | cut -d: -f6)\" >> /tmp/build-features/devcontainer-features.builtin.env\n",
+		containerUser, containerUser))
+
+	sb.WriteString("ARG _DEV_CONTAINERS_IMAGE_USER=root\n")
+	sb.WriteString("USER $_DEV_CONTAINERS_IMAGE_USER\n")
+
+	return sb.String()
 }
 
 func generateContainerEnvs(feature *config.FeatureSet) string {
